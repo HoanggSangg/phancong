@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { JWT_SECRET } = require('./auth');
 const { getSystemSettings } = require('../utils/systemSettings');
+const { isAdmin } = require('../utils/permissions');
 
 const ALWAYS_ALLOW_PREFIXES = [
   '/api/system/status',
@@ -34,7 +35,7 @@ const tryResolveAdmin = async (req) => {
 
     const decoded = jwt.verify(token, JWT_SECRET);
     const user = await User.findById(decoded.userId).select('role isActive').lean();
-    return Boolean(user?.isActive && user.role === 'admin');
+    return Boolean(user?.isActive && isAdmin(user));
   } catch {
     return false;
   }

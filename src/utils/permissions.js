@@ -1,4 +1,5 @@
 const ROLES = {
+  SUPER_ADMIN: 'super_admin',
   ADMIN: 'admin',
   GIAM_SAT: 'giam_sat',
   KTV: 'ktv',
@@ -7,9 +8,14 @@ const ROLES = {
   CVDV: 'cvdv',
 };
 
+const ADMIN_ROLES = [ROLES.SUPER_ADMIN, ROLES.ADMIN];
+const isSuperAdmin = (userOrRole) => (typeof userOrRole === 'object' ? userOrRole?.role : userOrRole) === ROLES.SUPER_ADMIN;
+const isAdmin = (userOrRole) => ADMIN_ROLES.includes(typeof userOrRole === 'object' ? userOrRole?.role : userOrRole);
+const canManageAccount = (actor, target) => Boolean(actor) && (isSuperAdmin(actor) || !isAdmin(target));
+
 const KTV_LIKE_ROLES = ['ktv', 'lai_xe', 'kho'];
 const GIAM_SAT_LIKE_ROLES = ['giam_sat', 'cvdv'];
-const UPLOAD_IMAGE_ROLES = ['admin', 'giam_sat', 'ktv', 'lai_xe', 'kho', 'cvdv'];
+const UPLOAD_IMAGE_ROLES = ['super_admin', 'admin', 'giam_sat', 'ktv', 'lai_xe', 'kho', 'cvdv'];
 
 const PERMISSION_CATALOG = [
   { key: 'cars.today', defaultRoles: ['admin', 'giam_sat', 'ktv', 'lai_xe', 'kho', 'cvdv'] },
@@ -47,21 +53,21 @@ const sanitizePermissions = (permissions) => {
 };
 
 const getDefaultPermissionsForRole = (role) =>
-  PERMISSION_CATALOG.filter((item) => item.defaultRoles.includes(role)).map((item) => item.key);
+  isAdmin(role) ? PERMISSION_KEYS : PERMISSION_CATALOG.filter((item) => item.defaultRoles.includes(role)).map((item) => item.key);
 
 const usesCustomPermissions = (user) =>
   Array.isArray(user?.permissions) && user.permissions.length > 0;
 
 const getEffectivePermissions = (user) => {
   if (!user) return [];
-  if (user.role === ROLES.ADMIN) return PERMISSION_KEYS;
+  if (isAdmin(user)) return PERMISSION_KEYS;
   if (usesCustomPermissions(user)) return sanitizePermissions(user.permissions);
   return getDefaultPermissionsForRole(user.role);
 };
 
 const hasPermission = (user, permissionKey) => {
   if (!user) return false;
-  if (user.role === ROLES.ADMIN) return true;
+  if (isAdmin(user)) return true;
   return getEffectivePermissions(user).includes(permissionKey);
 };
 
@@ -77,6 +83,10 @@ const isGiamSatLike = (roleOrUser) => {
 
 module.exports = {
   ROLES,
+  ADMIN_ROLES,
+  isAdmin,
+  isSuperAdmin,
+  canManageAccount,
   KTV_LIKE_ROLES,
   GIAM_SAT_LIKE_ROLES,
   UPLOAD_IMAGE_ROLES,

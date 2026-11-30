@@ -1,11 +1,12 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const { setupAuditLog } = require('../utils/auditLog');
-const { hasPermission } = require('../utils/permissions');
+const { hasPermission, isAdmin } = require('../utils/permissions');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'phancong-dev-secret-change-me';
 const USER_CACHE_TTL_MS = 60_000;
 const userCache = new Map();
+const invalidateUserCache = (userId) => userCache.delete(String(userId));
 
 const authenticate = async (req, res, next) => {
   try {
@@ -22,7 +23,8 @@ const authenticate = async (req, res, next) => {
 
     const decoded = jwt.verify(token, JWT_SECRET);
     const cached = userCache.get(String(decoded.userId));
-    if (cached && cached.expiresAt > Date.now() && cached.user) {
+    const refreshIdentity = (req.originalUrl || '').split('?')[0] === '/api/auth/me';
+    if (!refreshIdentity && cached && cached.expiresAt > Date.now() && cached.user) {
       req.user = cached.user;
       setupAuditLog(req, res);
       return next();
@@ -57,7 +59,7 @@ const access = (roles, permission) => (req, res, next) => {
   }
 
   try {
-    if (req.user.role === 'admin') {
+    if (isAdmin(req.user)) {
       return next();
     }
 
@@ -96,4 +98,5 @@ module.exports = {
   signToken,
   sanitizeUser,
   JWT_SECRET,
+  invalidateUserCache,
 };

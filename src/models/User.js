@@ -24,7 +24,7 @@ const userSchema = new Schema({
   },
   role: {
     type: String,
-    enum: ['admin', 'giam_sat', 'ktv', 'lai_xe', 'kho', 'cvdv'],
+    enum: ['super_admin', 'admin', 'giam_sat', 'ktv', 'lai_xe', 'kho', 'cvdv'],
     default: 'ktv',
   },
   worker: {

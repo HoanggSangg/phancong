@@ -64,6 +64,7 @@ const initializeSocket = (httpServer) => {
 
   io.on('connection', (socket) => {
     const user = socket.user;
+    socket.join(`user:${user.id}`);
     const now = new Date();
     const ip = socket.handshake.headers['x-forwarded-for']
       || socket.handshake.address

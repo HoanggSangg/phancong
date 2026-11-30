@@ -5,6 +5,7 @@ node_modules/
 .env
 .env.*
 *.env
+.web-push-vapid.json
 
 # Logs
 npm-debug.log*

@@ -1,8 +1,24 @@
 const User = require('../models/User');
 const Worker = require('../models/Worker');
-const { signToken, sanitizeUser } = require('../middleware/auth');
-const { sanitizePermissions } = require('../utils/permissions');
+const { signToken, sanitizeUser, invalidateUserCache } = require('../middleware/auth');
+const { sanitizePermissions, ROLES, isAdmin, isSuperAdmin, canManageAccount, hasPermission } = require('../utils/permissions');
 const { validateGiamSatWorkerLink } = require('../utils/teamScope');
+
+const authorizeAccountWrite = async (req, res, target, role) => {
+  const actor = await User.findById(req.user._id);
+  if (!actor?.isActive || !hasPermission(actor, 'system.users')) { res.status(403).json({ message: 'Tài khoản không còn hoạt động' }); return false; }
+  if (role !== undefined && !Object.values(ROLES).includes(role)) { res.status(400).json({ message: 'Vai trò không hợp lệ' }); return false; }
+  if (!canManageAccount(actor, target) || (isAdmin(role) && !isSuperAdmin(actor))) {
+    res.status(403).json({ message: 'Chỉ Super Admin được quản lý tài khoản Admin và Super Admin' }); return false;
+  }
+  if (target && isSuperAdmin(target) && (req.body.isActive === false || (role !== undefined && !isSuperAdmin(role)))) {
+    if (String(actor._id) === String(target._id)) { res.status(400).json({ message: 'Không thể tự khóa hoặc hạ quyền Super Admin' }); return false; }
+    if (target.isActive && await User.countDocuments({ role: ROLES.SUPER_ADMIN, isActive: true, _id: { $ne: target._id } }) === 0) {
+      res.status(400).json({ message: 'Phải giữ ít nhất một Super Admin đang hoạt động' }); return false;
+    }
+  }
+  return true;
+};
 
 const register = async (req, res) => {
   try {
@@ -26,7 +42,7 @@ const register = async (req, res) => {
     let worker = null;
 
     if (userCount === 0) {
-      role = 'admin';
+      role = 'super_admin';
     } else if (workerId) {
       const linkedWorker = await Worker.findById(workerId);
       if (!linkedWorker) {
@@ -46,7 +62,7 @@ const register = async (req, res) => {
     const token = signToken(user._id);
 
     return res.status(201).json({
-      message: userCount === 0 ? 'Tạo tài khoản admin đầu tiên thành công' : 'Đăng ký thành công',
+      message: userCount === 0 ? 'Tạo tài khoản Super Admin đầu tiên thành công' : 'Đăng ký thành công',
       token,
       user: sanitizeUser(user),
     });
@@ -113,6 +129,7 @@ const createUser = async (req, res) => {
       return res.status(400).json({ message: 'Thiếu thông tin tạo tài khoản' });
     }
 
+    if (!await authorizeAccountWrite(req, res, null, role || 'ktv')) return;
     const exists = await User.findOne({ username: username.trim().toLowerCase() });
     if (exists) {
       return res.status(400).json({ message: 'Tên đăng nhập đã tồn tại' });
@@ -160,6 +177,7 @@ const updateUser = async (req, res) => {
       return res.status(404).json({ message: 'Không tìm thấy tài khoản' });
     }
 
+    if (!await authorizeAccountWrite(req, res, user, role)) return;
     if (fullName?.trim()) user.fullName = fullName.trim();
     if (role) user.role = role;
     if (typeof isActive === 'boolean') user.isActive = isActive;
@@ -193,6 +211,7 @@ const updateUser = async (req, res) => {
     }
 
     await user.save();
+    invalidateUserCache(user._id);
 
     return res.json({
       message: 'Cập nhật tài khoản thành công',
@@ -211,11 +230,15 @@ const deleteUser = async (req, res) => {
       return res.status(400).json({ message: 'Không thể xóa tài khoản đang đăng nhập' });
     }
 
-    const user = await User.findByIdAndDelete(id);
+    const user = await User.findById(id);
     if (!user) {
       return res.status(404).json({ message: 'Không tìm thấy tài khoản' });
     }
 
+    if (!await authorizeAccountWrite(req, res, user)) return;
+    if (isSuperAdmin(user) && user.isActive && await User.countDocuments({ role: ROLES.SUPER_ADMIN, isActive: true, _id: { $ne: user._id } }) === 0) return res.status(400).json({ message: 'Phải giữ ít nhất một Super Admin đang hoạt động' });
+    await User.findByIdAndDelete(id);
+    invalidateUserCache(id);
     req.auditDeleted = {
       label: user.fullName ? `${user.fullName} (@${user.username})` : user.username,
     };

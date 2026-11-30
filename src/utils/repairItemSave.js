@@ -1,5 +1,6 @@
 const RepairOrderItem = require('../models/RepairOrderItem');
 const { getPinnedRevenueDate } = require('./revenue');
+const { notifyAssignmentSaved } = require('./assignmentNotifications');
 
 const invokeHandler = async (handler, req) => {
   let status = 200;
@@ -48,7 +49,12 @@ const preparedRepairHandler = (prepare, loadResponse) => async (req, res) => {
       writing = true;
       await RepairOrderItem.bulkWrite(plan, { ordered: true });
     }
-    return res.json(await loadResponse(req));
+    const result = await loadResponse(req);
+    if (plan.length) {
+      // A push delivery failure must not turn a successful save into a failed save.
+      notifyAssignmentSaved(req, result.car).catch(() => console.warn('Không gửi được thông báo phân công cho admin'));
+    }
+    return res.json(result);
   } catch (error) {
     req.auditChanges = previousAudit;
     const validationError = error.name === 'ValidationError' || error.name === 'CastError';

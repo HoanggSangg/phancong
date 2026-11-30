@@ -20,6 +20,7 @@ const CAR_STATUS_LABELS = {
 };
 
 const ROLE_LABELS = {
+  super_admin: 'Super Admin',
   admin: 'Admin',
   giam_sat: 'Giám sát',
   ktv: 'KTV',

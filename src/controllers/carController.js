@@ -266,6 +266,15 @@ const getCarById = async (req, res) => {
 const createCar = async (req, res) => {
   try {
     const data = { ...req.body };
+    if (!data.supervisor || !data.location) {
+      return res.status(400).json({ message: 'Vui lòng chọn đầy đủ giám sát và địa điểm' });
+    }
+    if (!require('mongoose').isValidObjectId(data.supervisor) || !require('mongoose').isValidObjectId(data.location)) {
+      return res.status(400).json({ message: 'Giám sát hoặc địa điểm không hợp lệ' });
+    }
+    if (!await Supervisor.exists({ _id: data.supervisor })) {
+      return res.status(400).json({ message: 'Giám sát không hợp lệ' });
+    }
 
     // Bỏ hạng mục Hủy / Ghi thêm — kể cả khi FE gửi nhầm
     const repairItems = (Array.isArray(data.repairItems) ? data.repairItems : []).filter(
