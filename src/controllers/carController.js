@@ -273,16 +273,23 @@ const getCarById = async (req, res) => {
 
 const duplicateCarDetails = '_id plateNumber roNumber roCode roKey';
 
-const sendDuplicateCar = (res, car, code) => res.status(409).json({
-  code,
-  car,
-  message: code === 'DUPLICATE_RO'
-    ? `RO đã tồn tại ở xe ${car?.plateNumber || ''}. Không thể thêm trùng RO.`
-    : `Xe ${car.plateNumber} đang có hồ sơ chưa bàn giao.`,
-});
+const normalizePlateForDuplicate = (plate) => normalizePlateSearch(plate).replace(/[.-]/g, '');
+
+const sendDuplicateRO = (res, car, plateNumber) => {
+  const plate = normalizePlateForDuplicate(plateNumber);
+  const sameCar = Boolean(plate && car && normalizePlateForDuplicate(car.plateNumber) === plate);
+  return res.status(409).json({
+    code: sameCar ? 'DUPLICATE_CAR' : 'DUPLICATE_RO',
+    ...(sameCar ? { car } : {}),
+    message: car?.plateNumber
+      ? `RO đã tồn tại ở xe ${car.plateNumber}.`
+      : 'RO này đã tồn tại.',
+  });
+};
 
 const createCar = async (req, res) => {
   let roKey;
+  let plateNumber;
   try {
     const data = { ...req.body };
     if (!data.supervisor || !data.location) {
@@ -332,22 +339,13 @@ const createCar = async (req, res) => {
     data.roCode = normalizedRO.roCode;
     data.roKey = normalizedRO.roKey;
     roKey = data.roKey;
+    data.plateNumber = normalizePlateSearch(data.plateNumber);
+    plateNumber = data.plateNumber;
 
     const duplicateFilter = buildDuplicateROFilter(data.roNumber, data.roCode);
     const duplicateRO = await Car.findOne(duplicateFilter).select(duplicateCarDetails).lean();
     if (duplicateRO) {
-      return sendDuplicateCar(res, duplicateRO, 'DUPLICATE_RO');
-    }
-
-    data.plateNumber = normalizePlateSearch(data.plateNumber);
-    const plateRegex = data.plateNumber.replace(/[.-]/g, '')
-      .split('').map(escapeRegex).join('[\\s.-]*');
-    if (plateRegex) {
-      const duplicatePlate = await Car.findOne({
-        plateNumber: { $regex: `^[\\s.-]*${plateRegex}[\\s.-]*$`, $options: 'i' },
-        status: { $ne: 'delivered' },
-      }).sort({ createdAt: -1 }).select(duplicateCarDetails).lean();
-      if (duplicatePlate) return sendDuplicateCar(res, duplicatePlate, 'DUPLICATE_PLATE');
+      return sendDuplicateRO(res, duplicateRO, plateNumber);
     }
 
     if (data.location) {
@@ -462,7 +460,7 @@ const createCar = async (req, res) => {
     if (error.code === 11000 && error.keyPattern?.roKey) {
       const duplicateRO = await Car.findOne({ roKey }).select(duplicateCarDetails).lean()
         .catch(() => null);
-      return sendDuplicateCar(res, duplicateRO, 'DUPLICATE_RO');
+      return sendDuplicateRO(res, duplicateRO, plateNumber);
     }
 
     console.error('Lỗi tạo xe:', error);
