@@ -16,7 +16,6 @@ const carSchema = new Schema({
   roKey: {
     type: String,
     default: '',
-    index: true,
   },
 
   externalCarTypeName: { type: String, default: '' },

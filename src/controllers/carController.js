@@ -1,6 +1,7 @@
 const { invokeHandler, prepareRepairUpdate, prepareRepairInsert, preparedRepairHandler } = require('../utils/repairItemSave');
 ﻿const Car = require('../models/Car');
 const Worker = require('../models/Worker');
+const { isValidObjectId } = require('mongoose');
 const Supervisor = require('../models/Supervisor');
 const RepairOrderItem = require('../models/RepairOrderItem');
 const Location = require('../models/Location');
@@ -38,7 +39,6 @@ const { isKtvLike } = require('../utils/permissions');
 const {
   normalizeROFields,
   buildDuplicateROFilter,
-  getROLookupTokens,
 } = require('../utils/roKey');
 const { resolveExternalItemCost, enrichRepairItemCost } = require('../utils/repairItemCost');
 const { extractExternalCarFields, isExcludedQuoteLine } = require('../utils/externalCarData');
@@ -113,6 +113,11 @@ const buildManageCarsFilter = (query = {}, ktvWorkerId = null) => {
     filter['workers.worker'] = ktvWorkerId;
   }
 
+  if (query.carId) {
+    filter._id = query.carId;
+    return filter;
+  }
+
   if (query.location && query.location !== 'all') {
     filter.location = query.location;
   }
@@ -145,6 +150,9 @@ const buildManageCarsFilter = (query = {}, ktvWorkerId = null) => {
 
 const getManageCarsList = async (req, res) => {
   try {
+    if (req.query.carId && (typeof req.query.carId !== 'string' || !isValidObjectId(req.query.carId))) {
+      return res.status(400).json({ message: 'Mã xe không hợp lệ' });
+    }
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 50));
     const ktvWorkerId = getKtvWorkerId(req.user);
@@ -263,13 +271,24 @@ const getCarById = async (req, res) => {
   }
 };
 
+const duplicateCarDetails = '_id plateNumber roNumber roCode roKey';
+
+const sendDuplicateCar = (res, car, code) => res.status(409).json({
+  code,
+  car,
+  message: code === 'DUPLICATE_RO'
+    ? `RO đã tồn tại ở xe ${car?.plateNumber || ''}. Không thể thêm trùng RO.`
+    : `Xe ${car.plateNumber} đang có hồ sơ chưa bàn giao.`,
+});
+
 const createCar = async (req, res) => {
+  let roKey;
   try {
     const data = { ...req.body };
     if (!data.supervisor || !data.location) {
       return res.status(400).json({ message: 'Vui lòng chọn đầy đủ giám sát và địa điểm' });
     }
-    if (!require('mongoose').isValidObjectId(data.supervisor) || !require('mongoose').isValidObjectId(data.location)) {
+    if (!isValidObjectId(data.supervisor) || !isValidObjectId(data.location)) {
       return res.status(400).json({ message: 'Giám sát hoặc địa điểm không hợp lệ' });
     }
     if (!await Supervisor.exists({ _id: data.supervisor })) {
@@ -312,21 +331,23 @@ const createCar = async (req, res) => {
     data.roNumber = normalizedRO.roNumber;
     data.roCode = normalizedRO.roCode;
     data.roKey = normalizedRO.roKey;
+    roKey = data.roKey;
 
     const duplicateFilter = buildDuplicateROFilter(data.roNumber, data.roCode);
-    const duplicateRO = duplicateFilter
-      ? await Car.findOne(duplicateFilter)
-        .select('_id plateNumber roNumber roCode currentDate')
-        .lean()
-      : null;
-
+    const duplicateRO = await Car.findOne(duplicateFilter).select(duplicateCarDetails).lean();
     if (duplicateRO) {
-      const roLabel = getROLookupTokens(data.roNumber, data.roCode).join(' / ')
-        || normalizedRO.roKey;
+      return sendDuplicateCar(res, duplicateRO, 'DUPLICATE_RO');
+    }
 
-      return res.status(400).json({
-        message: `RO ${roLabel} đã tồn tại ở xe ${duplicateRO.plateNumber}. Không thể thêm trùng RO.`,
-      });
+    data.plateNumber = normalizePlateSearch(data.plateNumber);
+    const plateRegex = data.plateNumber.replace(/[.-]/g, '')
+      .split('').map(escapeRegex).join('[\\s.-]*');
+    if (plateRegex) {
+      const duplicatePlate = await Car.findOne({
+        plateNumber: { $regex: `^[\\s.-]*${plateRegex}[\\s.-]*$`, $options: 'i' },
+        status: { $ne: 'delivered' },
+      }).sort({ createdAt: -1 }).select(duplicateCarDetails).lean();
+      if (duplicatePlate) return sendDuplicateCar(res, duplicatePlate, 'DUPLICATE_PLATE');
     }
 
     if (data.location) {
@@ -439,9 +460,9 @@ const createCar = async (req, res) => {
     return res.status(201).json(car);
   } catch (error) {
     if (error.code === 11000 && error.keyPattern?.roKey) {
-      return res.status(400).json({
-        message: 'RO này đã tồn tại. Không thể thêm xe trùng RO.',
-      });
+      const duplicateRO = await Car.findOne({ roKey }).select(duplicateCarDetails).lean()
+        .catch(() => null);
+      return sendDuplicateCar(res, duplicateRO, 'DUPLICATE_RO');
     }
 
     console.error('Lỗi tạo xe:', error);

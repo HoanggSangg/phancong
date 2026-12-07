@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const { unlink } = require('node:fs/promises');
 const { URL } = require('url');
 const express = require('express');
 const axios = require('axios');
@@ -7,6 +8,9 @@ const { authenticate, access } = require('../middleware/auth');
 const { optionalAuthenticate } = require('../middleware/optionalAuth');
 const { createManualOperationLog } = require('../utils/createManualOperationLog');
 const Car = require('../models/Car');
+const {
+  findVideo, getVideoType, isVideoFileName, listVideos, saveVideo, videoDirectory,
+} = require('../utils/documentVideoStorage');
 
 const router = express.Router();
 
@@ -40,6 +44,9 @@ const getBaseTt = (soChungTu = '') =>
 
 const getImageKind = (soChungTu = '') =>
   /^hpt\//i.test(String(soChungTu || '').trim()) ? 'parts' : 'car';
+
+const getVideoDirectory = (soChungTu) =>
+  videoDirectory(getBaseTt(soChungTu), getImageKind(soChungTu));
 
 const buildUploadsPath = (soChungTu, fileName) => {
   const docPath = String(soChungTu)
@@ -124,7 +131,8 @@ const writeDocumentImageLog = async ({ req, action, soChungTu, fileName = '' }) 
   if (!user) return null;
 
   const context = await resolveDocumentContext(soChungTu);
-  const kindLabel = context.kind === 'parts' ? 'ảnh phụ tùng' : 'ảnh xe';
+  const mediaLabel = getVideoType(fileName) ? 'video' : 'ảnh';
+  const kindLabel = `${mediaLabel} ${context.kind === 'parts' ? 'phụ tùng' : 'xe'}`;
   const actionLabel = action === 'delete' ? 'Xóa' : 'Tải lên';
   const safeFileName = String(fileName || '').trim();
   const targetLabel =
@@ -194,6 +202,7 @@ const handleContext = async (req, res) => {
 };
 
 const handleFiles = async (req, res) => {
+  let videos = [];
   try {
     const soChungTu = String(req.query.soChungTu || '').trim();
     if (!soChungTu) {
@@ -203,18 +212,20 @@ const handleFiles = async (req, res) => {
       return res.status(400).json({ message: 'Số chứng từ không hợp lệ' });
     }
 
+    videos = await listVideos(getVideoDirectory(soChungTu));
     const response = await axios.get(`${IMAGE_API_BASE}api/ImageAPI/GetFiles`, {
       params: { soChungTu },
       headers: { Accept: 'application/json' },
-      timeout: 30_000,
+      timeout: 20_000,
       validateStatus: () => true,
     });
 
     if (response.status === 404 || response.status === 500) {
-      return res.json([]);
+      return res.json(videos);
     }
 
     if (response.status < 200 || response.status >= 300) {
+      if (videos.length) return res.json(videos);
       return res.status(502).json({
         message: `Không lấy được danh sách ảnh (HTTP ${response.status})`,
       });
@@ -224,8 +235,9 @@ const handleFiles = async (req, res) => {
       ? response.data.filter((item) => typeof item === 'string' && item.trim())
       : [];
 
-    return res.json(files);
+    return res.json([...new Set([...videos, ...files])]);
   } catch (error) {
+    if (videos.length) return res.json(videos);
     return res.status(502).json({
       message: 'Không kết nối được máy chủ ảnh',
       detail: error.message,
@@ -233,12 +245,26 @@ const handleFiles = async (req, res) => {
   }
 };
 
-const handleContent = (req, res) => {
+const handleContent = async (req, res) => {
   const soChungTu = String(req.query.soChungTu || '').trim();
   const fileName = String(req.query.fileName || '').trim();
 
   if (!isSafeDocKey(soChungTu) || !isSafeFileName(fileName)) {
     return res.status(400).json({ message: 'Tham số không hợp lệ' });
+  }
+
+  const video = await findVideo(getVideoDirectory(soChungTu), fileName);
+  if (video) {
+    res.type(getVideoType(fileName));
+    res.set('X-Content-Type-Options', 'nosniff');
+    if (req.query.download === '1') res.attachment(fileName);
+    return res.sendFile(video, { cacheControl: false }, (error) => {
+      if (!error) return;
+      if (res.headersSent) return res.destroy(error);
+      if (!res.destroyed) {
+        res.status(error.status || 500).json({ message: 'Không đọc được tệp video' });
+      }
+    });
   }
 
   let target;
@@ -352,43 +378,90 @@ const handleUpload = (req, res) => {
   delete headers.host;
   headers.host = target.host;
 
-  const proxyReq = lib.request(
-    target,
-    {
-      method: 'POST',
-      headers,
-    },
-    (proxyRes) => {
-      const status = proxyRes.statusCode || 502;
-      const outHeaders = { ...proxyRes.headers };
-      res.writeHead(status, outHeaders);
-      proxyRes.pipe(res);
-
-      if (status >= 200 && status < 300) {
-        writeDocumentImageLog({
-          req,
-          action: 'upload',
-          soChungTu,
-          fileName,
-        }).catch(() => {});
-      }
-    },
-  );
-
-  proxyReq.on('error', (error) => {
-    if (!res.headersSent) {
-      res.status(502).json({
-        message: 'Không kết nối được máy chủ ảnh',
-        detail: error.message,
-      });
-    }
-  });
-
-  req.on('aborted', () => {
+  let failed = false;
+  const failUpload = (message, error) => {
+    if (failed || res.writableEnded || res.destroyed) return;
+    failed = true;
+    req.unpipe(proxyReq);
+    req.resume();
     proxyReq.destroy();
+    console.error('[document-upload]', error?.code || 'UPSTREAM_ERROR', error?.message || message);
+    res.status(502).json({ message, code: error?.code || 'UPLOAD_UPSTREAM_ERROR' });
+  };
+  const proxyReq = lib.request(target, { method: 'POST', headers }, (proxyRes) => {
+    // Buffer only the small API response, never the uploaded file. This lets us
+    // return JSON when the storage server resets before its response completes.
+    const chunks = [];
+    let responseBytes = 0;
+    proxyRes.on('data', (chunk) => {
+      responseBytes += chunk.length;
+      if (responseBytes > 1024 * 1024) {
+        failUpload('Máy chủ lưu trữ trả phản hồi quá lớn');
+        proxyRes.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    proxyRes.on('aborted', () => failUpload('Máy chủ lưu trữ ngắt kết nối khi tải tệp. Vui lòng kiểm tra lại danh sách trước khi thử lại.'));
+    proxyRes.on('error', (error) => failUpload('Lỗi kết nối tới máy chủ lưu trữ khi tải tệp', error));
+    proxyRes.on('end', () => {
+      if (failed || res.destroyed) return;
+      const status = proxyRes.statusCode || 502;
+      if (status >= 400) {
+        const message = status === 413
+          ? 'Máy chủ lưu trữ từ chối vì tệp vượt giới hạn dung lượng của máy chủ.'
+          : status === 415
+            ? 'Máy chủ lưu trữ không chấp nhận định dạng tệp này.'
+            : status >= 500
+              ? 'Máy chủ lưu trữ gặp lỗi khi xử lý tệp (HTTP ' + status + '). Cần kiểm tra log API ImageAPI/UploadFiles trên máy chủ lưu trữ.'
+              : 'Máy chủ lưu trữ từ chối tải tệp (HTTP ' + status + ').';
+        console.error('[document-upload] storage HTTP', status);
+        res.status(status >= 500 ? 502 : status).json({
+          message, code: 'UPLOAD_STORAGE_REJECTED', upstreamStatus: status,
+        });
+        return;
+      }
+      const outHeaders = { ...proxyRes.headers };
+      delete outHeaders['transfer-encoding'];
+      delete outHeaders.connection;
+      outHeaders['content-length'] = responseBytes;
+      res.writeHead(status, outHeaders);
+      res.end(Buffer.concat(chunks));
+      if (status >= 200 && status < 300) {
+        writeDocumentImageLog({ req, action: 'upload', soChungTu, fileName }).catch(() => {});
+      }
+    });
   });
-
+  proxyReq.setTimeout(10 * 60 * 1000, () => failUpload('Máy chủ lưu trữ không phản hồi khi tải tệp'));
+  proxyReq.on('error', (error) => failUpload('Không kết nối được máy chủ lưu trữ hoặc kết nối bị ngắt. Vui lòng kiểm tra danh sách tệp trước khi thử lại.', error));
+  req.on('aborted', () => { failed = true; proxyReq.destroy(); });
+  req.on('error', (error) => failUpload('Kết nối từ thiết bị tải lên bị ngắt', error));
+  res.on('close', () => { if (!res.writableEnded) { failed = true; proxyReq.destroy(); } });
   req.pipe(proxyReq);
+};
+
+const handleVideoUpload = async (req, res) => {
+  const soChungTu = String(req.query.soChungTu || '').trim();
+  const fileName = String(req.query.fileName || '').trim();
+  if (!isSafeDocKey(soChungTu) || !isVideoFileName(fileName)) {
+    return res.status(400).json({ message: 'Số chứng từ hoặc tên tệp video không hợp lệ' });
+  }
+  if (!req.is('application/octet-stream')) {
+    return res.status(415).json({ message: 'Yêu cầu phải chứa dữ liệu tệp video' });
+  }
+
+  try {
+    await saveVideo(req, getVideoDirectory(soChungTu), fileName);
+  } catch (error) {
+    if (!error.status && !req.aborted) console.error('[document-video-upload]', error);
+    if (res.destroyed) return;
+    req.resume();
+    return res.status(error.status || 500).json({
+      message: error.status ? error.message : 'Không lưu được tệp video trên máy chủ',
+    });
+  }
+  writeDocumentImageLog({ req, action: 'upload', soChungTu, fileName }).catch(() => {});
+  return res.status(201).json({ fileName });
 };
 
 // —— Công khai: xem danh sách, xem ảnh, tải lên (không cần đăng nhập) ——
@@ -396,6 +469,7 @@ router.get('/context', handleContext);
 router.get('/files', handleFiles);
 router.get('/content', handleContent);
 router.post('/upload', optionalAuthenticate, handleUpload);
+router.post('/videos', optionalAuthenticate, handleVideoUpload);
 
 // —— Chỉ user đăng nhập mới được xóa ——
 router.delete(
@@ -409,6 +483,13 @@ router.delete(
 
       if (!isSafeDocKey(soChungTu) || !isSafeFileName(fileName)) {
         return res.status(400).json({ message: 'Tham số không hợp lệ' });
+      }
+
+      const video = await findVideo(getVideoDirectory(soChungTu), fileName);
+      if (video) {
+        await unlink(video);
+        writeDocumentImageLog({ req, action: 'delete', soChungTu, fileName }).catch(() => {});
+        return res.json({ message: 'Đã xóa video' });
       }
 
       const publicUrl = buildPublicFileUrl(soChungTu, fileName);
